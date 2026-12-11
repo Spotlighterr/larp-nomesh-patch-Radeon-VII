@@ -211,9 +211,10 @@ pub(crate) fn refused() {
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
@@ -224,6 +225,35 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
             false
         }
     }
+}
+
+// {4B9C6E12-9F31-4D85-8A2C-7E14B5C2F901}
+const PLACED_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x4b9c6e12_9f31_4d85_8a2c_7e14b5c2f901);
+
+/// Mark a texheap placement, whose allocator keeps the heap itself.
+pub(crate) fn mark_placed(resource: &ID3D12Resource) -> bool {
+    let marker: u8 = 1;
+    // SAFETY: a live placed resource; stores a 1-byte marker without adding COM references.
+    unsafe { resource.SetPrivateData(&PLACED_KEY, 1, Some(std::ptr::from_ref(&marker).cast())) }.is_ok()
+}
+
+/// Pool and texheap placements carry KEY / PLACED_KEY; reserved resources reject
+/// GetHeapProperties. Both committed and placed resources answer that query.
+pub(crate) fn is_aliasable(resource: &ID3D12Resource) -> bool {
+    let mut bytes = 0u32;
+    // SAFETY: size queries on private data; no bytes are read or written.
+    let pool_marker = unsafe { resource.GetPrivateData(&KEY, &mut bytes, None) };
+    if pool_marker.is_ok() || bytes > 0 {
+        return true;
+    }
+    bytes = 0;
+    let placed_marker = unsafe { resource.GetPrivateData(&PLACED_KEY, &mut bytes, None) };
+    if placed_marker.is_ok() || bytes > 0 {
+        return true;
+    }
+    let mut properties = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: this is a query on a live resource with an owned output.
+    unsafe { resource.GetHeapProperties(Some(&mut properties), None) }.is_err()
 }
 
 /// The description of a host buffer of `size` bytes, as

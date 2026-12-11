@@ -12403,6 +12403,7 @@ impl HostList {
 
     pub(crate) fn legacy_buffer_use(&self, buffer: &ID3D12Resource, who: Who) {
         if crate::barriers::legacy::enabled() {
+            self.trace_close(|| format!("legacy buffer use resource={:p} who={who:?}", buffer.as_raw()));
             self.legacy_buffers.lock().unwrap_or_else(|e| e.into_inner()).use_buffer(&self.list, buffer, who);
         }
     }
@@ -12431,6 +12432,7 @@ impl HostList {
         // After everything else the list records.
         self.own_back();
         if crate::barriers::legacy::enabled() {
+            self.trace_close(|| "legacy buffer transitions back to COMMON".to_owned());
             self.legacy_buffers.lock().unwrap_or_else(|e| e.into_inner()).finish(&self.list);
         }
         crate::cardzones::close(self);
@@ -12970,8 +12972,9 @@ impl HostList {
             from
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
+        self.trace_close(|| format!("own_use ResourceBarrier resource={:p} {from:#x}->{to:#x}", copy.texture.as_raw()));
         // SAFETY: an open list and a live texture.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        crate::barriers::legacy::emit(&self.list, &[barrier]);
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -12989,8 +12992,9 @@ impl HostList {
             })
             .collect();
         if !barriers.is_empty() {
+            self.trace_close(|| format!("own_back ResourceBarrier count={}", barriers.len()));
             // SAFETY: an open list and live textures (`away`).
-            unsafe { self.list.ResourceBarrier(&barriers) };
+            crate::barriers::legacy::emit(&self.list, &barriers);
         }
     }
 
@@ -13169,6 +13173,7 @@ impl HostList {
     pub(crate) fn close_trace_enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| larp_core::switch::on("LARP_CLOSE_TRACE")) || dred_on()
+            || crate::barriers::legacy::enabled()
     }
 
     pub(crate) fn trace_close(&self, what: impl FnOnce() -> String) {

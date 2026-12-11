@@ -2381,6 +2381,10 @@ fn host_texture(
     let Some(title) = title else {
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
+        // The layer's own placed views arrive with state bits, not a title
+        // layout number. Validate them against the actual host description.
+        let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
+        let state = crate::barriers::legacy::sanitize_state_for_desc(state, &plain);
         let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
@@ -2428,7 +2432,7 @@ fn host_texture(
                     )
                 } else {
                     host.device.CreatePlacedResource(
-                        pool_heap, *offset, &plain, crate::barriers::legacy::state(state, d.flags),
+                        pool_heap, *offset, &plain, crate::barriers::legacy::state_for_desc(state, &plain),
                         clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()), &mut texture,
                     )
                 }
@@ -2467,7 +2471,7 @@ fn host_texture(
                 )
             } else {
                 host.device.CreateCommittedResource(
-                    &heap, D3D12_HEAP_FLAG_NONE, &plain, crate::barriers::legacy::state(state, d.flags),
+                    &heap, D3D12_HEAP_FLAG_NONE, &plain, crate::barriers::legacy::state_for_desc(state, &plain),
                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()), &mut texture,
                 )
             }

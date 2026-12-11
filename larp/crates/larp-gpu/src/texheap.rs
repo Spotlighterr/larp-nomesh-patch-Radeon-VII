@@ -171,7 +171,11 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    let texture = unsafe { ID3D12Resource::from_raw(texture) };
+    if !crate::poolheap::mark_placed(&texture) {
+        tracing::warn!("placed texheap texture could not be marked for alias barrier classification");
+    }
+    Some(texture)
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken

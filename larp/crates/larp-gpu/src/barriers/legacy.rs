@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UINT;
 
 use super::{Global, Texture, LAYOUT_UNDEFINED};
 use crate::askwhy::Who;
@@ -37,6 +38,120 @@ pub(crate) fn state(layout: u32, flags: u32) -> D3D12_RESOURCE_STATES {
         _ => crate::host::fail(format_args!("legacy barriers: unsupported texture layout {layout}")),
     };
     D3D12_RESOURCE_STATES(crate::host::legal_for(flags, bits) as i32)
+}
+
+pub(crate) fn state_for_desc(layout: u32, desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_STATES {
+    sanitize_state_for_desc(state(layout, desc.Flags.0 as u32), desc)
+}
+
+fn valid_shading_rate_image(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Format == DXGI_FORMAT_R8_UINT
+        && desc.MipLevels == 1
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1
+        && desc.SampleDesc.Quality == 0
+        && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
+        && (desc.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) == 0)
+}
+
+pub(crate) fn sanitize_state_for_desc(state: D3D12_RESOURCE_STATES, desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_STATES {
+    let bits = state.0 as u32;
+    if (bits & 0x2000 != 0 && desc.SampleDesc.Count <= 1)
+        || (bits & 0x1000 != 0 && desc.SampleDesc.Count != 1)
+        || (bits & 0x100_0000 != 0 && !valid_shading_rate_image(desc)) {
+        D3D12_RESOURCE_STATE_COMMON
+    } else { state }
+}
+
+fn warn_invalid(reason: &'static str, barrier: &D3D12_RESOURCE_BARRIER) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    if SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(reason) {
+        let details = unsafe { match barrier.Type {
+            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                let t = &*barrier.Anonymous.Transition;
+                let desc = t.pResource.as_ref().map(|r| r.GetDesc());
+                format!("resource={:p} subresource={} before={:#x} after={:#x} desc={desc:?}",
+                    t.pResource.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()),
+                    t.Subresource, t.StateBefore.0, t.StateAfter.0)
+            }
+            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {
+                let a = &*barrier.Anonymous.Aliasing;
+                format!("before={:p} after={:p}",
+                    a.pResourceBefore.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()),
+                    a.pResourceAfter.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()))
+            }
+            D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                format!("resource={:p}", barrier.Anonymous.UAV.pResource.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()))
+            }
+            _ => String::new(),
+        }};
+        tracing::warn!(reason, kind = barrier.Type.0, flags = barrier.Flags.0,
+            details, "invalid legacy barrier skipped (first occurrence)");
+    }
+}
+
+/// Reject barriers which the D3D12 runtime would reject at Close().
+pub(crate) fn valid(barrier: &D3D12_RESOURCE_BARRIER) -> bool {
+    let reason = unsafe {
+        match barrier.Type {
+            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                let t = &*barrier.Anonymous.Transition;
+                let resource = t.pResource.as_ref();
+                if let Some(resource) = resource {
+                    let desc = resource.GetDesc();
+                    let before = t.StateBefore.0 as u32;
+                    let after = t.StateAfter.0 as u32;
+                    let write = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
+                    let illegal = |bits: u32| {
+                        let writes = bits & write;
+                        writes != 0 && (bits != writes || writes.count_ones() != 1)
+                    };
+                    let shape = crate::resource::shape_of(resource, &desc);
+                    let count = shape[0].saturating_mul(shape[1]).saturating_mul(shape[2]);
+                    let mut heap = D3D12_HEAP_PROPERTIES::default();
+                    let fixed_heap = resource.GetHeapProperties(Some(&mut heap), None).is_ok()
+                        && (heap.Type == D3D12_HEAP_TYPE_UPLOAD || heap.Type == D3D12_HEAP_TYPE_READBACK);
+                    if (barrier.Flags.0 & !3 != 0) || barrier.Flags.0 == 3 { Some("invalid transition barrier flags") }
+                    else if before == after { Some("identical transition states") }
+                    else if illegal(before) || illegal(after) { Some("combined write/read or multiple write states") }
+                    else if t.Subresource != u32::MAX && t.Subresource >= count { Some("subresource outside resource") }
+                    else if fixed_heap { Some("upload/readback heap transition") }
+                    else if (before | after) & 0x2000 != 0 && desc.SampleDesc.Count <= 1 { Some("resolve source on single sample resource") }
+                    else if (before | after) & 0x1000 != 0 && desc.SampleDesc.Count != 1 { Some("resolve destination on multisample resource") }
+                    else if (before | after) & 0x100_0000 != 0 && !valid_shading_rate_image(&desc) {
+                        Some("invalid shading rate source")
+                    } else { None }
+                } else { Some("null transition resource") }
+            }
+            D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                (barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE).then_some("UAV barrier has flags")
+            }
+            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {
+                let a = &*barrier.Anonymous.Aliasing;
+                if barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE { Some("aliasing barrier has flags") }
+                else if a.pResourceBefore.as_ref().is_some_and(|r| !crate::poolheap::is_aliasable(r)) ||
+                    a.pResourceAfter.as_ref().is_some_and(|r| !crate::poolheap::is_aliasable(r)) {
+                    Some("committed resource in aliasing barrier")
+                } else { None }
+            }
+            _ => Some("unknown barrier type"),
+        }
+    };
+    if let Some(reason) = reason { warn_invalid(reason, barrier); false } else { true }
+}
+
+pub(crate) fn emit(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    let mut start = 0;
+    for (index, barrier) in barriers.iter().enumerate() {
+        if !valid(barrier) {
+            if start < index { unsafe { list.ResourceBarrier(&barriers[start..index]) }; }
+            start = index + 1;
+        }
+    }
+    if start < barriers.len() { unsafe { list.ResourceBarrier(&barriers[start..]) }; }
 }
 
 fn subresources(sub: [u32; 6], [mips, slices, planes]: [u32; 3]) -> Vec<u32> {
@@ -97,15 +212,16 @@ fn transition(resource: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_
 
 pub(super) fn record(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
     if !globals.is_empty() {
-        unsafe { list.ResourceBarrier(&[uav()]); }
+        emit(list, &[uav()]);
     }
     for t in textures {
         let Some(resource) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
         let desc = unsafe { resource.GetDesc() };
-        let from = state(t.layout[0], desc.Flags.0 as u32);
-        let to = state(t.layout[1], desc.Flags.0 as u32);
-        if t.layout[0] == LAYOUT_UNDEFINED || t.flags & 1 != 0 {
-            unsafe { list.ResourceBarrier(&[alias(resource)]); }
+        let from = state_for_desc(t.layout[0], &desc);
+        let to = state_for_desc(t.layout[1], &desc);
+        if (t.layout[0] == LAYOUT_UNDEFINED || t.flags & 1 != 0)
+            && crate::poolheap::is_aliasable(resource) {
+            emit(list, &[alias(resource)]);
         }
         if from != to {
             let indices = if t.sub[0] == u32::MAX && t.sub[1] == 0 {
@@ -115,10 +231,10 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, globals: &[Global], textu
             };
             let barriers: Vec<_> = indices.into_iter().map(|sub| transition(resource, from, to, sub)).collect();
             if !barriers.is_empty() {
-                unsafe { list.ResourceBarrier(&barriers); }
+                emit(list, &barriers);
             }
         } else if from == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
-            unsafe { list.ResourceBarrier(&[uav()]); }
+            emit(list, &[uav()]);
         }
     }
 }
@@ -146,14 +262,16 @@ impl Buffers {
             let mut heap = D3D12_HEAP_PROPERTIES::default();
             let desc = unsafe { buffer.GetDesc() };
             let ok = unsafe { buffer.GetHeapProperties(Some(&mut heap), None) }.is_ok();
-            let track = ok && heap.Type == D3D12_HEAP_TYPE_DEFAULT &&
+            // A reserved buffer has no heap properties. Treat its initial
+            // state as COMMON; upload and readback heaps have fixed states.
+            let track = (!ok || heap.Type == D3D12_HEAP_TYPE_DEFAULT) &&
                 desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
             (buffer.clone(), track.then_some(D3D12_RESOURCE_STATE_COMMON))
         });
         let Some(old) = *stored else { return };
         let next = buffer_state(who);
         if old != next {
-            unsafe { list.ResourceBarrier(&[crate::host::transition(buffer, old, next)]); }
+            emit(list, &[crate::host::transition(buffer, old, next)]);
             *stored = Some(next);
         }
     }
@@ -168,7 +286,7 @@ impl Buffers {
             crate::host::transition(buffer, *old, D3D12_RESOURCE_STATE_COMMON)
         }).collect();
         if !transitions.is_empty() {
-            unsafe { list.ResourceBarrier(&transitions); }
+            emit(list, &transitions);
         }
     }
 }
@@ -228,6 +346,21 @@ mod tests {
             };
             let src = make(&texture_desc, D3D12_HEAP_TYPE_DEFAULT, state(0, 0));
             let dst = make(&texture_desc, D3D12_HEAP_TYPE_DEFAULT, state(0, 0));
+            let allocation = device.GetResourceAllocationInfo(0, &[texture_desc]);
+            let mut heap: Option<ID3D12Heap> = None;
+            device.CreateHeap(&D3D12_HEAP_DESC {
+                SizeInBytes: allocation.SizeInBytes,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: allocation.Alignment,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+            }, &mut heap).unwrap();
+            let heap = heap.unwrap();
+            let mut placed: Option<ID3D12Resource> = None;
+            device.CreatePlacedResource(&heap, 0, &texture_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut placed).unwrap();
+            let placed = placed.unwrap();
+            assert!(crate::poolheap::mark_placed(&placed));
+            assert!(!crate::poolheap::is_aliasable(&src));
+            assert!(crate::poolheap::is_aliasable(&placed));
             let barrier = |resource: &ID3D12Resource, from, to| Texture {
                 sync: [1, 1], access: [0, 0], layout: [from, to],
                 resource: resource.as_raw(), sub: super::super::WHOLE, flags: 0,
@@ -236,6 +369,48 @@ mod tests {
             list.CopyResource(&dst, &src);
             record(&list, &[], &[barrier(&src, 7, 0), barrier(&dst, 8, 1)]);
             record(&list, &[], &[barrier(&dst, 1, 0)]);
+            for texture in [&src, &placed] {
+                let mut discard = barrier(texture, LAYOUT_UNDEFINED, 7);
+                discard.flags = 1;
+                record(&list, &[], &[discard]);
+                record(&list, &[], &[barrier(texture, 7, 0)]);
+            }
+            assert!(!valid(&alias(&src)));
+            assert!(valid(&alias(&placed)));
+            let mut same = transition(&src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, 0);
+            assert!(!valid(&same));
+            same.Anonymous.Transition.StateAfter = D3D12_RESOURCE_STATES(0x4 | 0x800);
+            assert!(!valid(&same));
+            let mut null = transition(&src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
+            null.Anonymous.Transition.pResource = ManuallyDrop::new(None);
+            assert!(!valid(&null));
+            let mut bad_uav = uav();
+            bad_uav.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+            assert!(!valid(&bad_uav));
+            let mut bad_alias = alias(&placed);
+            bad_alias.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+            assert!(!valid(&bad_alias));
+            assert!(!valid(&transition(&src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, 99)));
+            assert!(!valid(&transition(&upload, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_SOURCE, 0)));
+            assert!(!valid(&transition(&src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, 0)));
+            let single_source = state_for_desc(9, &texture_desc);
+            assert_eq!(single_source, D3D12_RESOURCE_STATE_COMMON);
+            let multisampled = D3D12_RESOURCE_DESC {
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..texture_desc
+            };
+            assert_eq!(state_for_desc(10, &multisampled), D3D12_RESOURCE_STATE_COMMON);
+            let msaa = make(&multisampled, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            assert!(!valid(&transition(&msaa, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RESOLVE_DEST, 0)));
+            assert_eq!(state_for_desc(11, &texture_desc), D3D12_RESOURCE_STATE_COMMON);
+            let rate_desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UINT, MipLevels: 1, ..texture_desc };
+            assert_eq!(state_for_desc(11, &rate_desc), D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE);
+            let bad_rate_desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UINT, MipLevels: 2, ..texture_desc };
+            assert_eq!(state_for_desc(11, &bad_rate_desc), D3D12_RESOURCE_STATE_COMMON);
+            assert_eq!(state_for_desc(9, &multisampled), D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+            assert_eq!(state_for_desc(10, &texture_desc), D3D12_RESOURCE_STATE_RESOLVE_DEST);
             list.Close().unwrap();
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let cmd: ID3D12CommandList = list.cast().unwrap();

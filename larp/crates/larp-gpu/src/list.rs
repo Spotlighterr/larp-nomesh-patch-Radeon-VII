@@ -1086,19 +1086,28 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             None
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
+        1 => {
+            let first = if b.first.is_null() {
                 b.first
             } else {
                 host(b.first)?
-            },
-            second: if b.second == 0 {
+            };
+            let second = if b.second == 0 {
                 0
             } else {
                 host(b.second as This)? as u64
-            },
-            ..*b
-        }),
+            };
+            let aliasable = |raw: This| {
+                if raw.is_null() { return true; }
+                let raw_resource = raw.cast_mut().cast::<std::ffi::c_void>();
+                unsafe { windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw_borrowed(&raw_resource) }
+                    .is_some_and(crate::poolheap::is_aliasable)
+            };
+            let first = if aliasable(first) { first } else { std::ptr::null() };
+            let second = if aliasable(second as This) { second } else { 0 };
+            if (!b.first.is_null() || b.second != 0) && first.is_null() && second == 0 { return None; }
+            Some(Barrier { first, second, flags: 0, ..*b })
+        }
         2 => Some(Barrier {
             first: if b.first.is_null() {
                 b.first
@@ -1111,7 +1120,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                     None => host(b.first)?,
                 }
             },
-            ..*b
+            flags: 0, ..*b
         }),
         _ => None,
     }
@@ -1164,7 +1173,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            if crate::host::HostList::close_trace_enabled() {
+                list.trace_close(|| format!("title legacy ResourceBarrier: {} entries", host.len()));
+            }
+            crate::barriers::legacy::emit(&list.list, host);
         }
     }
     0

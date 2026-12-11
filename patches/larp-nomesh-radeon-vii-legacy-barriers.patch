@@ -1,0 +1,558 @@
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 057dd0b..c978d8e 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -370,7 +370,7 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
+         return;
+     }
+     match list.cast::<ID3D12GraphicsCommandList7>() {
+-        Ok(list7) => record(&list7, &[], barriers),
++        Ok(list7) => record(&list7, &[], barriers, None),
+         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+     }
+ }
+@@ -982,13 +982,16 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
+     }
+     #[cfg(feature = "diagnostics")]
+     crate::passes::by(wait.site());
+-    record(&list.list7, &[wait.global()], &[]);
++    record(&list.list7, &[wait.global()], &[], Some(list));
+ }
+ 
+ /// One `Barrier` call of the global barriers `globals` and the texture
+ /// barriers `textures` (not both empty), a group of each kind there is.
+-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
++fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture], trace: Option<&HostList>) {
+     if legacy::enabled() {
++        if let Some(trace) = trace {
++            trace.trace_close(|| format!("legacy barrier group globals={} textures={}", globals.len(), textures.len()));
++        }
+         match list7.cast::<ID3D12GraphicsCommandList>() {
+             Ok(list) => legacy::record(&list, globals, textures),
+             Err(e) => crate::host::fail(format_args!("legacy barrier list interface unavailable ({e})")),
+@@ -1092,7 +1095,7 @@ fn record_focus_masks(list: &HostList, read: &Read, indices: &[usize], zero: &ID
+         first[i].access[1] = ACCESS_COPY_DEST;
+         first[i].sync[1] = SYNC_COPY;
+     }
+-    record(&list.list7, &read.kept, &first);
++    record(&list.list7, &read.kept, &first, Some(list));
+     let mut after = Vec::with_capacity(indices.len());
+     for &i in indices {
+         let t = read.textures[i];
+@@ -1121,7 +1124,7 @@ fn record_focus_masks(list: &HostList, read: &Read, indices: &[usize], zero: &ID
+             ..t
+         });
+     }
+-    record(&list.list7, &[], &after);
++    record(&list.list7, &[], &after, Some(list));
+     list.keep(zero);
+     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+     let n = COUNT.fetch_add(indices.len() as u64, std::sync::atomic::Ordering::Relaxed);
+@@ -1183,7 +1186,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
+             if let Some(zero) = zero.as_ref() {
+                 record_focus_masks(list, read, &zero_indices, zero.as_ref());
+             } else {
+-                record(&list.list7, &read.kept, &read.textures);
++                record(&list.list7, &read.kept, &read.textures, Some(list));
+             }
+             #[cfg(feature = "diagnostics")]
+             recorded(list, stats::SITE_TITLE);
+@@ -1225,7 +1228,7 @@ pub(crate) fn sync_wait(list: &HostList) {
+     list.noted_barrier();
+     #[cfg(feature = "diagnostics")]
+     crate::passes::by(stats::SITE_SYNC);
+-    record(&list.list7, &[FULL], &[]);
++    record(&list.list7, &[FULL], &[], Some(list));
+     #[cfg(feature = "diagnostics")]
+     recorded(list, stats::SITE_SYNC);
+ }
+@@ -1238,7 +1241,7 @@ pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result
+     if legacy::enabled() {
+         legacy::record(list, &[FULL], &[]);
+     } else {
+-        record(&list.cast()?, &[FULL], &[]);
++        record(&list.cast()?, &[FULL], &[], None);
+     }
+     Ok(())
+ }
+diff --git a/crates/larp-gpu/src/barriers/legacy.rs b/crates/larp-gpu/src/barriers/legacy.rs
+index c9101f2..de3536c 100644
+--- a/crates/larp-gpu/src/barriers/legacy.rs
++++ b/crates/larp-gpu/src/barriers/legacy.rs
+@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+ 
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::core::Interface;
++use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UINT;
+ 
+ use super::{Global, Texture, LAYOUT_UNDEFINED};
+ use crate::askwhy::Who;
+@@ -39,6 +40,120 @@ pub(crate) fn state(layout: u32, flags: u32) -> D3D12_RESOURCE_STATES {
+     D3D12_RESOURCE_STATES(crate::host::legal_for(flags, bits) as i32)
+ }
+ 
++pub(crate) fn state_for_desc(layout: u32, desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_STATES {
++    sanitize_state_for_desc(state(layout, desc.Flags.0 as u32), desc)
++}
++
++fn valid_shading_rate_image(desc: &D3D12_RESOURCE_DESC) -> bool {
++    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
++        && desc.Format == DXGI_FORMAT_R8_UINT
++        && desc.MipLevels == 1
++        && desc.DepthOrArraySize == 1
++        && desc.SampleDesc.Count == 1
++        && desc.SampleDesc.Quality == 0
++        && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
++        && (desc.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) == 0)
++}
++
++pub(crate) fn sanitize_state_for_desc(state: D3D12_RESOURCE_STATES, desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_STATES {
++    let bits = state.0 as u32;
++    if (bits & 0x2000 != 0 && desc.SampleDesc.Count <= 1)
++        || (bits & 0x1000 != 0 && desc.SampleDesc.Count != 1)
++        || (bits & 0x100_0000 != 0 && !valid_shading_rate_image(desc)) {
++        D3D12_RESOURCE_STATE_COMMON
++    } else { state }
++}
++
++fn warn_invalid(reason: &'static str, barrier: &D3D12_RESOURCE_BARRIER) {
++    use std::collections::HashSet;
++    use std::sync::{Mutex, OnceLock};
++    static SEEN: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
++    if SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(reason) {
++        let details = unsafe { match barrier.Type {
++            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
++                let t = &*barrier.Anonymous.Transition;
++                let desc = t.pResource.as_ref().map(|r| r.GetDesc());
++                format!("resource={:p} subresource={} before={:#x} after={:#x} desc={desc:?}",
++                    t.pResource.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()),
++                    t.Subresource, t.StateBefore.0, t.StateAfter.0)
++            }
++            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {
++                let a = &*barrier.Anonymous.Aliasing;
++                format!("before={:p} after={:p}",
++                    a.pResourceBefore.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()),
++                    a.pResourceAfter.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()))
++            }
++            D3D12_RESOURCE_BARRIER_TYPE_UAV => {
++                format!("resource={:p}", barrier.Anonymous.UAV.pResource.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()))
++            }
++            _ => String::new(),
++        }};
++        tracing::warn!(reason, kind = barrier.Type.0, flags = barrier.Flags.0,
++            details, "invalid legacy barrier skipped (first occurrence)");
++    }
++}
++
++/// Reject barriers which the D3D12 runtime would reject at Close().
++pub(crate) fn valid(barrier: &D3D12_RESOURCE_BARRIER) -> bool {
++    let reason = unsafe {
++        match barrier.Type {
++            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
++                let t = &*barrier.Anonymous.Transition;
++                let resource = t.pResource.as_ref();
++                if let Some(resource) = resource {
++                    let desc = resource.GetDesc();
++                    let before = t.StateBefore.0 as u32;
++                    let after = t.StateAfter.0 as u32;
++                    let write = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
++                    let illegal = |bits: u32| {
++                        let writes = bits & write;
++                        writes != 0 && (bits != writes || writes.count_ones() != 1)
++                    };
++                    let shape = crate::resource::shape_of(resource, &desc);
++                    let count = shape[0].saturating_mul(shape[1]).saturating_mul(shape[2]);
++                    let mut heap = D3D12_HEAP_PROPERTIES::default();
++                    let fixed_heap = resource.GetHeapProperties(Some(&mut heap), None).is_ok()
++                        && (heap.Type == D3D12_HEAP_TYPE_UPLOAD || heap.Type == D3D12_HEAP_TYPE_READBACK);
++                    if (barrier.Flags.0 & !3 != 0) || barrier.Flags.0 == 3 { Some("invalid transition barrier flags") }
++                    else if before == after { Some("identical transition states") }
++                    else if illegal(before) || illegal(after) { Some("combined write/read or multiple write states") }
++                    else if t.Subresource != u32::MAX && t.Subresource >= count { Some("subresource outside resource") }
++                    else if fixed_heap { Some("upload/readback heap transition") }
++                    else if (before | after) & 0x2000 != 0 && desc.SampleDesc.Count <= 1 { Some("resolve source on single sample resource") }
++                    else if (before | after) & 0x1000 != 0 && desc.SampleDesc.Count != 1 { Some("resolve destination on multisample resource") }
++                    else if (before | after) & 0x100_0000 != 0 && !valid_shading_rate_image(&desc) {
++                        Some("invalid shading rate source")
++                    } else { None }
++                } else { Some("null transition resource") }
++            }
++            D3D12_RESOURCE_BARRIER_TYPE_UAV => {
++                (barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE).then_some("UAV barrier has flags")
++            }
++            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {
++                let a = &*barrier.Anonymous.Aliasing;
++                if barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE { Some("aliasing barrier has flags") }
++                else if a.pResourceBefore.as_ref().is_some_and(|r| !crate::poolheap::is_aliasable(r)) ||
++                    a.pResourceAfter.as_ref().is_some_and(|r| !crate::poolheap::is_aliasable(r)) {
++                    Some("committed resource in aliasing barrier")
++                } else { None }
++            }
++            _ => Some("unknown barrier type"),
++        }
++    };
++    if let Some(reason) = reason { warn_invalid(reason, barrier); false } else { true }
++}
++
++pub(crate) fn emit(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
++    let mut start = 0;
++    for (index, barrier) in barriers.iter().enumerate() {
++        if !valid(barrier) {
++            if start < index { unsafe { list.ResourceBarrier(&barriers[start..index]) }; }
++            start = index + 1;
++        }
++    }
++    if start < barriers.len() { unsafe { list.ResourceBarrier(&barriers[start..]) }; }
++}
++
+ fn subresources(sub: [u32; 6], [mips, slices, planes]: [u32; 3]) -> Vec<u32> {
+     if sub[1] == 0 {
+         if sub[0] == u32::MAX || sub[0] < mips.saturating_mul(slices).saturating_mul(planes) {
+@@ -97,15 +212,16 @@ fn transition(resource: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_
+ 
+ pub(super) fn record(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
+     if !globals.is_empty() {
+-        unsafe { list.ResourceBarrier(&[uav()]); }
++        emit(list, &[uav()]);
+     }
+     for t in textures {
+         let Some(resource) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
+         let desc = unsafe { resource.GetDesc() };
+-        let from = state(t.layout[0], desc.Flags.0 as u32);
+-        let to = state(t.layout[1], desc.Flags.0 as u32);
+-        if t.layout[0] == LAYOUT_UNDEFINED || t.flags & 1 != 0 {
+-            unsafe { list.ResourceBarrier(&[alias(resource)]); }
++        let from = state_for_desc(t.layout[0], &desc);
++        let to = state_for_desc(t.layout[1], &desc);
++        if (t.layout[0] == LAYOUT_UNDEFINED || t.flags & 1 != 0)
++            && crate::poolheap::is_aliasable(resource) {
++            emit(list, &[alias(resource)]);
+         }
+         if from != to {
+             let indices = if t.sub[0] == u32::MAX && t.sub[1] == 0 {
+@@ -115,10 +231,10 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, globals: &[Global], textu
+             };
+             let barriers: Vec<_> = indices.into_iter().map(|sub| transition(resource, from, to, sub)).collect();
+             if !barriers.is_empty() {
+-                unsafe { list.ResourceBarrier(&barriers); }
++                emit(list, &barriers);
+             }
+         } else if from == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+-            unsafe { list.ResourceBarrier(&[uav()]); }
++            emit(list, &[uav()]);
+         }
+     }
+ }
+@@ -146,14 +262,16 @@ impl Buffers {
+             let mut heap = D3D12_HEAP_PROPERTIES::default();
+             let desc = unsafe { buffer.GetDesc() };
+             let ok = unsafe { buffer.GetHeapProperties(Some(&mut heap), None) }.is_ok();
+-            let track = ok && heap.Type == D3D12_HEAP_TYPE_DEFAULT &&
++            // A reserved buffer has no heap properties. Treat its initial
++            // state as COMMON; upload and readback heaps have fixed states.
++            let track = (!ok || heap.Type == D3D12_HEAP_TYPE_DEFAULT) &&
+                 desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+             (buffer.clone(), track.then_some(D3D12_RESOURCE_STATE_COMMON))
+         });
+         let Some(old) = *stored else { return };
+         let next = buffer_state(who);
+         if old != next {
+-            unsafe { list.ResourceBarrier(&[crate::host::transition(buffer, old, next)]); }
++            emit(list, &[crate::host::transition(buffer, old, next)]);
+             *stored = Some(next);
+         }
+     }
+@@ -168,7 +286,7 @@ impl Buffers {
+             crate::host::transition(buffer, *old, D3D12_RESOURCE_STATE_COMMON)
+         }).collect();
+         if !transitions.is_empty() {
+-            unsafe { list.ResourceBarrier(&transitions); }
++            emit(list, &transitions);
+         }
+     }
+ }
+@@ -228,6 +346,21 @@ mod tests {
+             };
+             let src = make(&texture_desc, D3D12_HEAP_TYPE_DEFAULT, state(0, 0));
+             let dst = make(&texture_desc, D3D12_HEAP_TYPE_DEFAULT, state(0, 0));
++            let allocation = device.GetResourceAllocationInfo(0, &[texture_desc]);
++            let mut heap: Option<ID3D12Heap> = None;
++            device.CreateHeap(&D3D12_HEAP_DESC {
++                SizeInBytes: allocation.SizeInBytes,
++                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++                Alignment: allocation.Alignment,
++                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
++            }, &mut heap).unwrap();
++            let heap = heap.unwrap();
++            let mut placed: Option<ID3D12Resource> = None;
++            device.CreatePlacedResource(&heap, 0, &texture_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut placed).unwrap();
++            let placed = placed.unwrap();
++            assert!(crate::poolheap::mark_placed(&placed));
++            assert!(!crate::poolheap::is_aliasable(&src));
++            assert!(crate::poolheap::is_aliasable(&placed));
+             let barrier = |resource: &ID3D12Resource, from, to| Texture {
+                 sync: [1, 1], access: [0, 0], layout: [from, to],
+                 resource: resource.as_raw(), sub: super::super::WHOLE, flags: 0,
+@@ -236,6 +369,48 @@ mod tests {
+             list.CopyResource(&dst, &src);
+             record(&list, &[], &[barrier(&src, 7, 0), barrier(&dst, 8, 1)]);
+             record(&list, &[], &[barrier(&dst, 1, 0)]);
++            for texture in [&src, &placed] {
++                let mut discard = barrier(texture, LAYOUT_UNDEFINED, 7);
++                discard.flags = 1;
++                record(&list, &[], &[discard]);
++                record(&list, &[], &[barrier(texture, 7, 0)]);
++            }
++            assert!(!valid(&alias(&src)));
++            assert!(valid(&alias(&placed)));
++            let mut same = transition(&src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, 0);
++            assert!(!valid(&same));
++            same.Anonymous.Transition.StateAfter = D3D12_RESOURCE_STATES(0x4 | 0x800);
++            assert!(!valid(&same));
++            let mut null = transition(&src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
++            null.Anonymous.Transition.pResource = ManuallyDrop::new(None);
++            assert!(!valid(&null));
++            let mut bad_uav = uav();
++            bad_uav.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
++            assert!(!valid(&bad_uav));
++            let mut bad_alias = alias(&placed);
++            bad_alias.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
++            assert!(!valid(&bad_alias));
++            assert!(!valid(&transition(&src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, 99)));
++            assert!(!valid(&transition(&upload, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_SOURCE, 0)));
++            assert!(!valid(&transition(&src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, 0)));
++            let single_source = state_for_desc(9, &texture_desc);
++            assert_eq!(single_source, D3D12_RESOURCE_STATE_COMMON);
++            let multisampled = D3D12_RESOURCE_DESC {
++                MipLevels: 1,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 },
++                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
++                ..texture_desc
++            };
++            assert_eq!(state_for_desc(10, &multisampled), D3D12_RESOURCE_STATE_COMMON);
++            let msaa = make(&multisampled, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
++            assert!(!valid(&transition(&msaa, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RESOLVE_DEST, 0)));
++            assert_eq!(state_for_desc(11, &texture_desc), D3D12_RESOURCE_STATE_COMMON);
++            let rate_desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UINT, MipLevels: 1, ..texture_desc };
++            assert_eq!(state_for_desc(11, &rate_desc), D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE);
++            let bad_rate_desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UINT, MipLevels: 2, ..texture_desc };
++            assert_eq!(state_for_desc(11, &bad_rate_desc), D3D12_RESOURCE_STATE_COMMON);
++            assert_eq!(state_for_desc(9, &multisampled), D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
++            assert_eq!(state_for_desc(10, &texture_desc), D3D12_RESOURCE_STATE_RESOLVE_DEST);
+             list.Close().unwrap();
+             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+             let cmd: ID3D12CommandList = list.cast().unwrap();
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 11da68b..ea66fbc 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -12403,6 +12403,7 @@ impl HostList {
+ 
+     pub(crate) fn legacy_buffer_use(&self, buffer: &ID3D12Resource, who: Who) {
+         if crate::barriers::legacy::enabled() {
++            self.trace_close(|| format!("legacy buffer use resource={:p} who={who:?}", buffer.as_raw()));
+             self.legacy_buffers.lock().unwrap_or_else(|e| e.into_inner()).use_buffer(&self.list, buffer, who);
+         }
+     }
+@@ -12431,6 +12432,7 @@ impl HostList {
+         // After everything else the list records.
+         self.own_back();
+         if crate::barriers::legacy::enabled() {
++            self.trace_close(|| "legacy buffer transitions back to COMMON".to_owned());
+             self.legacy_buffers.lock().unwrap_or_else(|e| e.into_inner()).finish(&self.list);
+         }
+         crate::cardzones::close(self);
+@@ -12970,8 +12972,9 @@ impl HostList {
+             from
+         };
+         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
++        self.trace_close(|| format!("own_use ResourceBarrier resource={:p} {from:#x}->{to:#x}", copy.texture.as_raw()));
+         // SAFETY: an open list and a live texture.
+-        unsafe { self.list.ResourceBarrier(&[barrier]) };
++        crate::barriers::legacy::emit(&self.list, &[barrier]);
+     }
+ 
+     /// Before the close: every texture of the layer's own the list has out
+@@ -12989,8 +12992,9 @@ impl HostList {
+             })
+             .collect();
+         if !barriers.is_empty() {
++            self.trace_close(|| format!("own_back ResourceBarrier count={}", barriers.len()));
+             // SAFETY: an open list and live textures (`away`).
+-            unsafe { self.list.ResourceBarrier(&barriers) };
++            crate::barriers::legacy::emit(&self.list, &barriers);
+         }
+     }
+ 
+@@ -13169,6 +13173,7 @@ impl HostList {
+     pub(crate) fn close_trace_enabled() -> bool {
+         static ON: OnceLock<bool> = OnceLock::new();
+         *ON.get_or_init(|| larp_core::switch::on("LARP_CLOSE_TRACE")) || dred_on()
++            || crate::barriers::legacy::enabled()
+     }
+ 
+     pub(crate) fn trace_close(&self, what: impl FnOnce() -> String) {
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 8389cd7..24febf6 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -1086,19 +1086,28 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+             }
+             None
+         }
+-        1 => Some(Barrier {
+-            first: if b.first.is_null() {
++        1 => {
++            let first = if b.first.is_null() {
+                 b.first
+             } else {
+                 host(b.first)?
+-            },
+-            second: if b.second == 0 {
++            };
++            let second = if b.second == 0 {
+                 0
+             } else {
+                 host(b.second as This)? as u64
+-            },
+-            ..*b
+-        }),
++            };
++            let aliasable = |raw: This| {
++                if raw.is_null() { return true; }
++                let raw_resource = raw.cast_mut().cast::<std::ffi::c_void>();
++                unsafe { windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw_borrowed(&raw_resource) }
++                    .is_some_and(crate::poolheap::is_aliasable)
++            };
++            let first = if aliasable(first) { first } else { std::ptr::null() };
++            let second = if aliasable(second as This) { second } else { 0 };
++            if (!b.first.is_null() || b.second != 0) && first.is_null() && second == 0 { return None; }
++            Some(Barrier { first, second, flags: 0, ..*b })
++        }
+         2 => Some(Barrier {
+             first: if b.first.is_null() {
+                 b.first
+@@ -1111,7 +1120,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+                     None => host(b.first)?,
+                 }
+             },
+-            ..*b
++            flags: 0, ..*b
+         }),
+         _ => None,
+     }
+@@ -1164,7 +1173,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) ->
+                 )
+             };
+             // SAFETY: an open list and live resources.
+-            unsafe { list.list.ResourceBarrier(host) };
++            if crate::host::HostList::close_trace_enabled() {
++                list.trace_close(|| format!("title legacy ResourceBarrier: {} entries", host.len()));
++            }
++            crate::barriers::legacy::emit(&list.list, host);
+         }
+     }
+     0
+diff --git a/crates/larp-gpu/src/poolheap.rs b/crates/larp-gpu/src/poolheap.rs
+index 0b22e43..f5d71e8 100644
+--- a/crates/larp-gpu/src/poolheap.rs
++++ b/crates/larp-gpu/src/poolheap.rs
+@@ -211,9 +211,10 @@ pub(crate) fn refused() {
+ /// `resource`, placed in `heap`, holds it until the host destroys it.
+ /// `false` where it cannot be made to (said once): the caller lets the
+ /// resource go and makes the copy on its own.
++// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
++const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
++
+ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
+-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+     // SAFETY: a plain call on a live object; the host takes a reference of
+     // its own to the heap and releases it when it destroys the resource.
+     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+@@ -226,6 +227,35 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
+     }
+ }
+ 
++// {4B9C6E12-9F31-4D85-8A2C-7E14B5C2F901}
++const PLACED_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x4b9c6e12_9f31_4d85_8a2c_7e14b5c2f901);
++
++/// Mark a texheap placement, whose allocator keeps the heap itself.
++pub(crate) fn mark_placed(resource: &ID3D12Resource) -> bool {
++    let marker: u8 = 1;
++    // SAFETY: a live placed resource; stores a 1-byte marker without adding COM references.
++    unsafe { resource.SetPrivateData(&PLACED_KEY, 1, Some(std::ptr::from_ref(&marker).cast())) }.is_ok()
++}
++
++/// Pool and texheap placements carry KEY / PLACED_KEY; reserved resources reject
++/// GetHeapProperties. Both committed and placed resources answer that query.
++pub(crate) fn is_aliasable(resource: &ID3D12Resource) -> bool {
++    let mut bytes = 0u32;
++    // SAFETY: size queries on private data; no bytes are read or written.
++    let pool_marker = unsafe { resource.GetPrivateData(&KEY, &mut bytes, None) };
++    if pool_marker.is_ok() || bytes > 0 {
++        return true;
++    }
++    bytes = 0;
++    let placed_marker = unsafe { resource.GetPrivateData(&PLACED_KEY, &mut bytes, None) };
++    if placed_marker.is_ok() || bytes > 0 {
++        return true;
++    }
++    let mut properties = D3D12_HEAP_PROPERTIES::default();
++    // SAFETY: this is a query on a live resource with an owned output.
++    unsafe { resource.GetHeapProperties(Some(&mut properties), None) }.is_err()
++}
++
+ /// The description of a host buffer of `size` bytes, as
+ /// `Host::uav_buffer_from` makes it.
+ pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
+diff --git a/crates/larp-gpu/src/resource.rs b/crates/larp-gpu/src/resource.rs
+index 5952a8a..168c987 100644
+--- a/crates/larp-gpu/src/resource.rs
++++ b/crates/larp-gpu/src/resource.rs
+@@ -2381,6 +2381,10 @@ fn host_texture(
+     let Some(title) = title else {
+         let _zone = larp_tracy::zone!("host texture: placed in a heap");
+         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
++        // The layer's own placed views arrive with state bits, not a title
++        // layout number. Validate them against the actual host description.
++        let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
++        let state = crate::barriers::legacy::sanitize_state_for_desc(state, &plain);
+         let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+         name(&texture, false);
+         crate::host::note_texture(what, &texture);
+@@ -2428,7 +2432,7 @@ fn host_texture(
+                     )
+                 } else {
+                     host.device.CreatePlacedResource(
+-                        pool_heap, *offset, &plain, crate::barriers::legacy::state(state, d.flags),
++                        pool_heap, *offset, &plain, crate::barriers::legacy::state_for_desc(state, &plain),
+                         clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()), &mut texture,
+                     )
+                 }
+@@ -2467,7 +2471,7 @@ fn host_texture(
+                 )
+             } else {
+                 host.device.CreateCommittedResource(
+-                    &heap, D3D12_HEAP_FLAG_NONE, &plain, crate::barriers::legacy::state(state, d.flags),
++                    &heap, D3D12_HEAP_FLAG_NONE, &plain, crate::barriers::legacy::state_for_desc(state, &plain),
+                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()), &mut texture,
+                 )
+             }
+diff --git a/crates/larp-gpu/src/texheap.rs b/crates/larp-gpu/src/texheap.rs
+index f88f58c..469385b 100644
+--- a/crates/larp-gpu/src/texheap.rs
++++ b/crates/larp-gpu/src/texheap.rs
+@@ -171,7 +171,11 @@ pub(crate) fn texture(
+     }
+     crate::made::at("texture placed in a heap", bytes);
+     // SAFETY: a reference the call gave us.
+-    Some(unsafe { ID3D12Resource::from_raw(texture) })
++    let texture = unsafe { ID3D12Resource::from_raw(texture) };
++    if !crate::poolheap::mark_placed(&texture) {
++        tracing::warn!("placed texheap texture could not be marked for alias barrier classification");
++    }
++    Some(texture)
+ }
+ 
+ /// The bytes of the heaps on the card and, of them, those in pieces taken

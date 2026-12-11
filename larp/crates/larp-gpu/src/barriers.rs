@@ -370,7 +370,7 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
         return;
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
+        Ok(list7) => record(&list7, &[], barriers, None),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
 }
@@ -982,13 +982,16 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    record(&list.list7, &[wait.global()], &[], Some(list));
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture], trace: Option<&HostList>) {
     if legacy::enabled() {
+        if let Some(trace) = trace {
+            trace.trace_close(|| format!("legacy barrier group globals={} textures={}", globals.len(), textures.len()));
+        }
         match list7.cast::<ID3D12GraphicsCommandList>() {
             Ok(list) => legacy::record(&list, globals, textures),
             Err(e) => crate::host::fail(format_args!("legacy barrier list interface unavailable ({e})")),
@@ -1092,7 +1095,7 @@ fn record_focus_masks(list: &HostList, read: &Read, indices: &[usize], zero: &ID
         first[i].access[1] = ACCESS_COPY_DEST;
         first[i].sync[1] = SYNC_COPY;
     }
-    record(&list.list7, &read.kept, &first);
+    record(&list.list7, &read.kept, &first, Some(list));
     let mut after = Vec::with_capacity(indices.len());
     for &i in indices {
         let t = read.textures[i];
@@ -1121,7 +1124,7 @@ fn record_focus_masks(list: &HostList, read: &Read, indices: &[usize], zero: &ID
             ..t
         });
     }
-    record(&list.list7, &[], &after);
+    record(&list.list7, &[], &after, Some(list));
     list.keep(zero);
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNT.fetch_add(indices.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1183,7 +1186,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if let Some(zero) = zero.as_ref() {
                 record_focus_masks(list, read, &zero_indices, zero.as_ref());
             } else {
-                record(&list.list7, &read.kept, &read.textures);
+                record(&list.list7, &read.kept, &read.textures, Some(list));
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1225,7 +1228,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    record(&list.list7, &[FULL], &[], Some(list));
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -1238,7 +1241,7 @@ pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result
     if legacy::enabled() {
         legacy::record(list, &[FULL], &[]);
     } else {
-        record(&list.cast()?, &[FULL], &[]);
+        record(&list.cast()?, &[FULL], &[], None);
     }
     Ok(())
 }
