@@ -38,7 +38,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path previous -Force | Out-Null
-          gh release download v0.5.0 --repo $env:GITHUB_REPOSITORY --pattern larp-nomesh-v0.5.0-win64.zip --dir previous
+          gh release download v0.5.0 --repo cgz12345/larp-nomesh-patch --pattern larp-nomesh-v0.5.0-win64.zip --dir previous
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $old = 'previous/larp-nomesh-v0.5.0-win64.zip'
           $hash = (Get-FileHash $old -Algorithm SHA256).Hash.ToLowerInvariant()
