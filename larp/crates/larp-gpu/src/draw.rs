@@ -8723,14 +8723,22 @@ impl State {
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
-                list.list.ExecuteIndirect(
-                    &signature,
-                    max,
-                    &bounded,
-                    at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+                static SKIP_IND_DISPATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let skip_ind = kind == DISPATCH
+                    && *SKIP_IND_DISPATCH.get_or_init(|| {
+                        std::env::var("LARP_SKIP_INDIRECT_DISPATCH").ok().as_deref() == Some("1")
+                    });
+                if !skip_ind {
+                    crate::mesh_emu::note_dred(list, || format!("indirect kind {kind} max {max} {}", p.name));
+                    list.list.ExecuteIndirect(
+                        &signature,
+                        max,
+                        &bounded,
+                        at,
+                        counter.as_ref().map(|(s, _)| &s.buffer),
+                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    );
+                }
             }
         };
         #[cfg(feature = "diagnostics")]
