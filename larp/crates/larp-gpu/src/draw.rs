@@ -3709,9 +3709,15 @@ impl State {
                 return false;
             }
             // A program that reads title memory by address and traces no host structure walks
-            // the console's structures, which nothing builds.
+            // the console's structures, which nothing builds. On non-RT legacy hosts (e.g.
+            // AMD Radeon VII / Vega Wave64-only where Wave32 replacements are refused),
+            // running these walks chases unbuilt/unmapped console BVH pointers and causes
+            // GPU page faults. Drop them cleanly when host RT is off on legacy barriers.
             if plan.memory && !plan.structures {
                 crate::rt::walks_unbuilt(&stage.shader.hash);
+                if !crate::rt::on() && crate::barriers::legacy::enabled() {
+                    return false;
+                }
             }
             STORES.set(t.stores);
             #[cfg(feature = "diagnostics")]
@@ -5861,6 +5867,9 @@ impl State {
         }
         if plan.memory && !plan.structures {
             crate::rt::walks_unbuilt(&stage.shader.hash);
+            if !crate::rt::on() && crate::barriers::legacy::enabled() {
+                return None;
+            }
         }
         STORES.set(false);
         let mut made = std::mem::take(&mut self.scratch.made);
