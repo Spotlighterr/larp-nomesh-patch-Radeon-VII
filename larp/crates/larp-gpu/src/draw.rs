@@ -8616,12 +8616,22 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            let mut clamped = false;
             let bounded = if parts.is_some() {
+                clamped = true;
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+            } else if crate::barriers::legacy::enabled() {
+                let count_src = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                if let Some(res) = crate::indirect::bound(list, (&args.buffer, offset), count_src, (kind, stride, max)) {
+                    clamped = true;
+                    Some(res)
+                } else {
+                    Some((args.buffer.clone(), offset))
+                }
             } else {
                 Some((args.buffer.clone(), offset))
             };
+            let unclamped = !clamped;
             let Some((bounded, at)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
                 return false;
@@ -8683,6 +8693,14 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        // On the legacy D3D12 barrier path, `self.bind` / `self.prepare` above
+        // may have transitioned a shared buffer to `UNORDERED_ACCESS`. Re-assert
+        // `INDIRECT_ARGUMENT` (`GENERIC_READ`) on the argument/count buffers right
+        // before `ExecuteIndirect`.
+        list.legacy_buffer_use(&bounded, Who::Indirect);
+        if let Some((s, _)) = &counter {
+            list.legacy_buffer_use(&s.buffer, Who::Indirect);
+        }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {

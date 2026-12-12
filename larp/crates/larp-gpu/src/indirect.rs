@@ -468,6 +468,22 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
+/// Records, in `list`, the non-destructive clamp of `spec = (kind, stride, records)`
+/// at `src` (with optional `count` buffer) into a dedicated scratch buffer slot.
+/// Used on the legacy D3D12 barrier path to prevent uninitialized/corrupted indirect
+/// counts and UAV/INDIRECT_ARGUMENT state conflicts on the title's argument buffer.
+pub(crate) fn bound(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+) -> Option<(ID3D12Resource, u64)> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+}
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
@@ -677,9 +693,15 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    list.legacy_buffer_use(src.0, crate::askwhy::Who::RootSrv);
+    if let Some((count_buf, _)) = count {
+        list.legacy_buffer_use(count_buf, crate::askwhy::Who::RootSrv);
+    }
+    list.legacy_buffer_use(dst, crate::askwhy::Who::RootUav);
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+        list.legacy_buffer_use(dst, crate::askwhy::Who::Indirect);
     }
     recorded
 }
