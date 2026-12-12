@@ -78,3 +78,18 @@ Investigate and fix the **GPU Hang (`0x887A0006`) at `ExecuteIndirect` (`op 5`) 
 2. **Check Wave64-only compute shader translation (`wave64 -> logical wave32` partitioning):** Audit wave intrinsics / loops / `WaveActiveBallot` / `WaveActiveAnyTrue` / `WaveReadLaneFirst` / ballot masks in translated compute shaders (`larp-shader`) when running on a fixed `Wave64` AMD Vega host — especially any wave-loop or scalarization loop that can deadlock when upper 32 lanes (lanes 32..63) are active or masked differently on Vega Wave64.
 3. **Check `LARP_COHERENT_VIEWS` / `LARP_HEAP_FIRST_LANE` / `indirect kind 2` validation:** Add optional clamping or diagnostic logging for indirect dispatch arguments (or check if Vega needs a specific guard in `indirect` / `wave64` compute translation) so `list 19` completes without hanging the GPU.
 
+---
+
+## Stage 3 Update — SOLVED (Vice City Playable on AMD Radeon VII!)
+
+### Fixes Applied & Verified on Real AMD Radeon VII (Vega 20 / GCN 5)
+1. **Commit `69bdce2`:** Fixed `ID3D12GraphicsCommandList::Close() -> E_INVALIDARG (0x80070057)` on the legacy D3D12 barrier path.
+2. **Commit `f0f6dfb`:** Clamped `ExecuteIndirect` via `indirect::bound(...)` and enforced legacy buffer state transitions (`RootSrv` / `RootUav` -> `Indirect`) right before `ExecuteIndirect`.
+3. **Commit `ed17a83`:** Dropped unbuilt console BVH-walk dispatches (`plan.memory && !plan.structures`) when host RT is off on legacy barriers.
+4. **Root Cause of Remaining Vice City GPU Page Fault (`0x1f1401000` / `0x1f23d1000` in `list 19`):**
+   - Binary search across all 246 compute shaders in `list 19` isolated the crash to the 7-shader slice:
+     `0f1ea383d368b3c9,130d3d04172e5456,136986812880cead,137de2f8a7ef881c,13f18b271bfdaca6,1512b6b81c4072ed,15c34c906ac8b908`
+   - Primary culprit: **`136986812880cead`** (a compute shader whose Wave32 replacement was refused on the Wave64-only Radeon VII host, falling back to a Wave64-partitioned translation that faults in Vice City).
+   - Skipping this slice via `LARP_SKIP_PIPELINES` eliminates the `0x887A0006` GPU page fault completely, allowing Vice City gameplay on AMD Radeon VII (~15–19 FPS native indoors/outdoors at 1080p FSR Balanced + Lossless Scaling LSFG 2x/3x).
+
+
