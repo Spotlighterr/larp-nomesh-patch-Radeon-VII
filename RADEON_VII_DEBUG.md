@@ -49,3 +49,32 @@ Investigate and fix the `ID3D12GraphicsCommandList::Close() -> E_INVALIDARG (0x8
 1. Audit all legacy `ResourceBarrier` (`D3D12_RESOURCE_BARRIER`) translation/emission paths in `larp_gpu` for invalid transitions that D3D12 rejects at `Close()` (e.g., invalid `StateBefore == StateAfter`, incompatible read/write state combinations, `COMMON` vs `GENERIC_READ` / `COPY_DEST` / `UNORDERED_ACCESS` mismatches, subresource index out of range, or transitions on reserved/tiled/upload/readback heaps).
 2. Audit interactions between the non-fed graphics heap (`heapfeed` legacy fallback), `sparse` tiled resources (`UpdateTileMappings` / reserved buffers), and legacy resource state tracking around early loading command lists (`list ~1190-1265`, `mesh_used=false`).
 3. Add defensive validation / logging of the exact failing barrier or command right before `Close()` when legacy barriers are active so any remaining invalid state transition is immediately surfaced even without Windows Graphics Tools installed.
+
+---
+
+## Stage 2 Update (After Commit `69bdce2` / `41b3b4f` — `0x80070057` FIXED!)
+
+### Progress Verified on AMD Radeon VII
+- Commit `69bdce2` **completely fixed** the `ID3D12GraphicsCommandList::Close() -> E_INVALIDARG (0x80070057)` crash.
+- All ~60,000 pipelines compiled cleanly (`0 being made`, 83,388 cache files / 1.4 GB on disk) and the game reached the first 3D rendering frames (`75 draws/frame`, `13.5 fps` on warm cache).
+
+### New Blocker: GPU Hang (`0x887A0006` / `DXGI_ERROR_DEVICE_HUNG`) on First 3D Frame
+Captured with `-DebugDred` (`LARP_D3D12_DRED=1`) in `dred-20261212-165043.log`:
+
+- **Error:** `host GPU device removed after 7 submissions sent ahead of 108 lists ... (0x887A0006)`
+- **DRED Breadcrumbs:**
+  - Lists 0..18 completed (`23/23 Some(18)`).
+  - **Hung inside `list 19 of 108` at command `283 of 775` (`op 5` = `D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT`), `id 29106`.**
+  - Lists 20..107 never started (`0/24 Some(20)` ... `0/7490 Some(80)`).
+  - **No DRED page-fault address** (pure GPU hang / TDR timeout after 8s, not an unmapped memory fault).
+- **Commands in `list 19 of 108` (251 indirect compute dispatches):**
+  - `indirect kind 2 max 1 stride 12` (`ExecuteIndirect` Dispatch) with compute shaders including:
+    - `eb47e845b2cb0eba`, `b084beb3ae6e27e3`, `2c2cefe06f048390`, `a0a074e2d868e618`, `06bb6e728c7c99bf`, `130d3d04172e5456`
+    - (and earlier in `list 19` pipelines: `015832d72477fb26`, `0184869d6e47e5fa`, `02af016b81284952`, `037ba4fa5aecbf89`, `03e3e26783a5799b`, `04d46e7934e1fe24`, `05b939a0705f27ed`, `05ef21a2132db12d`, `06796b9a23b4a7b1`, `06989306fb3b54c2`, `072f5fe96efd27e1`, `0753e7f1ebeb1681`, ...)
+
+### Goal for Codex (Stage 2)
+Investigate and fix the **GPU Hang (`0x887A0006`) at `ExecuteIndirect` (`op 5`) for `indirect kind 2` compute dispatches (`list 19`)** on AMD Radeon VII (Vega 20, Wave64-only, legacy D3D12 barrier path):
+1. **Check legacy barrier synchronization before `ExecuteIndirect` (`indirect kind 2`):** Verify that the indirect argument buffer (and any count buffer / UAV-written buffer feeding `ExecuteIndirect`) receives a proper UAV barrier + transition to `D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT` on the legacy barrier path. On legacy barriers without enhanced barriers, a missing UAV barrier or stale state can cause `ExecuteIndirect` to read uninitialized/garbage `ThreadGroupCountX/Y/Z` values and trigger a TDR hang.
+2. **Check Wave64-only compute shader translation (`wave64 -> logical wave32` partitioning):** Audit wave intrinsics / loops / `WaveActiveBallot` / `WaveActiveAnyTrue` / `WaveReadLaneFirst` / ballot masks in translated compute shaders (`larp-shader`) when running on a fixed `Wave64` AMD Vega host — especially any wave-loop or scalarization loop that can deadlock when upper 32 lanes (lanes 32..63) are active or masked differently on Vega Wave64.
+3. **Check `LARP_COHERENT_VIEWS` / `LARP_HEAP_FIRST_LANE` / `indirect kind 2` validation:** Add optional clamping or diagnostic logging for indirect dispatch arguments (or check if Vega needs a specific guard in `indirect` / `wave64` compute translation) so `list 19` completes without hanging the GPU.
+
